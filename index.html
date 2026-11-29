@@ -582,8 +582,11 @@ window._saveDraw = async function(catName, existingCatId) {
   if (!user) throw new Error('尚未登入');
   if (!currentNums) throw new Error('沒有號碼');
   const lot = window.Lottery.LOTS[curLot];
-  // 開獎日依「按下產生號碼」的時間計算，畫面與資料一致
-  const targetDrawDate = window.Lottery.targetDrawDate(curLot, pickedAt);
+  // 開獎日依「存檔」的時間計算，跟後端對獎一致（後端看存檔時間）
+  // 產生號碼後拖過銷售截止才存，會改參加下一期，圖卡日期也跟著改（11/30 決定）
+  const atPick = window.Lottery.targetDrawDate(curLot, pickedAt);
+  const targetDrawDate = window.Lottery.targetDrawDate(curLot, new Date());
+  const moved = !!(atPick && targetDrawDate && atPick !== targetDrawDate);
 
   const batch   = writeBatch(db);
   const drawRef = doc(collection(db, 'draws'));
@@ -622,7 +625,7 @@ window._saveDraw = async function(catName, existingCatId) {
   batch.set(doc(db, 'photos', drawRef.id), { uid: user.uid, data: photoCard });
 
   await batch.commit();
-  return { drawId: drawRef.id, catId: catRef.id, targetDrawDate };
+  return { drawId: drawRef.id, catId: catRef.id, targetDrawDate, moved };
 };
 
 // ── 首頁資料 ──────────────────────────────────────────────
@@ -1015,7 +1018,7 @@ const I18N = {
     untracked_tag:'僅娛樂・不自動對獎',
     draw_on:'{md}（{wd}）開獎',
     wd_0:'日', wd_1:'一', wd_2:'二', wd_3:'三', wd_4:'四', wd_5:'五', wd_6:'六',
-    saving:'儲存中...', save_failed:'儲存失敗，請再試一次', saved_ok:'✓ 已儲存！',
+    saving:'儲存中...', save_failed:'儲存失敗，請再試一次', saved_ok:'✓ 已儲存！', save_moved:'✓ 已儲存！本期已過銷售截止，這組改參加 {draw}',
     done_title:'{name} 已加入排行榜！', done_country:'現在代表 {country} 參賽',
     done_sub_untracked:'這組號碼僅供娛樂，不會自動對獎',
     status_pending:'待開獎', status_no_win:'未中獎', status_win:'中獎',
@@ -1108,7 +1111,7 @@ const I18N = {
     untracked_tag:'Just for fun · not auto-checked',
     draw_on:'Draw on {wd} {md}',
     wd_0:'Sun', wd_1:'Mon', wd_2:'Tue', wd_3:'Wed', wd_4:'Thu', wd_5:'Fri', wd_6:'Sat',
-    saving:'Saving...', save_failed:'Save failed, please try again', saved_ok:'✓ Saved!',
+    saving:'Saving...', save_failed:'Save failed, please try again', saved_ok:'✓ Saved!', save_moved:'✓ Saved! Sales for this draw have closed, so these numbers go to the next one ({draw})',
     done_title:'{name} joined the leaderboard!', done_country:'Now representing {country}',
     done_sub_untracked:'Just for fun — these numbers are not auto-checked',
     status_pending:'Pending', status_no_win:'No Win', status_win:'Won',
@@ -1201,7 +1204,7 @@ const I18N = {
     untracked_tag:'お楽しみ用・自動照合なし',
     draw_on:'{md}（{wd}）抽選',
     wd_0:'日', wd_1:'月', wd_2:'火', wd_3:'水', wd_4:'木', wd_5:'金', wd_6:'土',
-    saving:'保存中...', save_failed:'保存に失敗しました。もう一度お試しください', saved_ok:'✓ 保存しました！',
+    saving:'保存中...', save_failed:'保存に失敗しました。もう一度お試しください', saved_ok:'✓ 保存しました！', save_moved:'✓ 保存しました！今回の販売は締め切られたため、{draw}に変更しました',
     done_title:'{name} がランキングに参加しました！', done_country:'{country} 代表として参戦中',
     done_sub_untracked:'お楽しみ用の番号のため、自動照合は行いません',
     status_pending:'抽選待ち', status_no_win:'外れ', status_win:'当選',
@@ -1541,6 +1544,8 @@ function nextCardColor() {
 function drawColor(d) {
   return (d && Card.THEMES[d.cardColor]) ? d.cardColor : Card.themeName(String((d && d.date) || '').replace(/\./g, '/'));
 }
+// 這組號碼參加的開獎日：產生號碼時決定，存檔時若已過截止會改成下一期
+function curTarget(st) { return st.target !== undefined ? st.target : Lottery.targetDrawDate(st.curLot, st.pickedAt); }
 function resultColor() { var st = window._state; return Card.THEMES[st.cardColor] ? st.cardColor : Card.themeName(pickDateOf(st.pickedAt)); }
 
 function setFrameColor(imgEl, color) {
@@ -1560,7 +1565,7 @@ async function renderResultCard() {
       cv = _cards[key] = await Card.render({
         aspect: key, photo: photo, focus: st.focus,
         numbers: st.currentNums.main, special: st.currentNums.special,
-        text: cardText(st.curLot, st.catName, pickDateOf(st.pickedAt), Lottery.targetDrawDate(st.curLot, st.pickedAt)),
+        text: cardText(st.curLot, st.catName, pickDateOf(st.pickedAt), curTarget(st)),
         date: pickDateOf(st.pickedAt), theme: resultColor(),
       });
     }
@@ -1646,7 +1651,14 @@ async function saveCurrent() {
     var r = await window._saveDraw(st.catName, (_useExistingCat && _sameCatData) ? _sameCatData.id : null);
     st.saved = r;
     ga('save_draw', { lottery_type: st.curLot, cat_type: (_useExistingCat && _sameCatData) ? 'existing' : 'new', seconds_on_result: secOnResult() });
-    showToast(t('saved_ok'));
+    if (r.moved) {
+      st.target = r.targetDrawDate; _cards = {};
+      renderResultCard();   // 圖卡改成新的開獎日
+      showToast(t('save_moved').replace('{draw}', drawDateText(r.targetDrawDate)), 6000);
+      ga('save_moved_next_draw', { lottery_type: st.curLot });
+    } else {
+      showToast(t('saved_ok'));
+    }
   } catch (e) {
     console.error('saveDraw error:', e);
     ga('save_draw_error', { error_code: e.code || 'unknown' });
@@ -1815,7 +1827,7 @@ function startGenerate() {
     st.pickedAt = new Date();
     st.currentNums = Lottery.pick(st.curLot);
     st.cardColor = nextCardColor();
-    var target = Lottery.targetDrawDate(st.curLot, st.pickedAt);
+    var target = st.target = Lottery.targetDrawDate(st.curLot, st.pickedAt);
     st.resultAt = Date.now();
     resetVideoBtns();
     ga('generate_numbers', { lottery_type: st.curLot, cat_type: (_useExistingCat && _sameCatData) ? 'existing' : 'new',
@@ -1932,7 +1944,7 @@ function videoOpts(src) {
     return { key: 'r|' + _aspect + '|' + (st.currentNums ? st.currentNums.main.join(',') : '') + '|' + _curLang,
       name: st.catName, date: pickDateOf(st.pickedAt), aspect: _aspect, lot: st.curLot,
       opts: { aspect: _aspect, photo: st.cardPhotoImg, focus: st.focus, numbers: st.currentNums.main, special: st.currentNums.special,
-              text: cardText(st.curLot, st.catName, pickDateOf(st.pickedAt), Lottery.targetDrawDate(st.curLot, st.pickedAt)), date: pickDateOf(st.pickedAt), theme: resultColor() }, color: resultColor() };
+              text: cardText(st.curLot, st.catName, pickDateOf(st.pickedAt), curTarget(st)), date: pickDateOf(st.pickedAt), theme: resultColor() }, color: resultColor() };
   }
   var d = _modal.draw, a = _modal.aspect, legacy = d.schema == null, dd = String(d.date || '').replace(/\./g, '/');
   return { key: 'm|' + a + '|' + d.id + '|' + _curLang, name: d.catName, date: dd, aspect: a, lot: d.lotType,
@@ -1988,10 +2000,11 @@ async function shareModalCard() {
   if (r === 'downloaded') showToast(t('card_downloaded'));
 }
 
-function showToast(msg) {
+function showToast(msg, ms) {
   var t = document.getElementById('toast');
   t.textContent = msg; t.classList.add('show');
-  setTimeout(function() { t.classList.remove('show'); }, 2800);
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(function() { t.classList.remove('show'); }, ms || 2800);
 }
 window.showToast = showToast;
 
