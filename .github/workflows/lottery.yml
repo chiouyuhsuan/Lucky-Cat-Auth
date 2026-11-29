@@ -19,6 +19,10 @@ on:
         description: '只修正指定的舊紀錄（選號 ID，逗號分隔）'
         type: string
         default: ''
+      force_tw:
+        description: '人工指定期別對獎（選號ID=YYYY-MM-DD，逗號分隔）'
+        type: string
+        default: ''
   # 修改對獎程式時，自動用正式資料試跑一次（不寫入），結果貼到 PR
   push:
     branches-ignore: [main]
@@ -56,9 +60,11 @@ jobs:
           DRY: ${{ github.event_name == 'push' || inputs.dry_run == true }}
           LEGACY: ${{ github.event_name == 'push' }}
           FIX_LEGACY: ${{ inputs.fix_legacy }}
+          FORCE_TW: ${{ inputs.force_tw }}
         run: |
           ARGS=""
           if [ -n "$FIX_LEGACY" ]; then ARGS="--fix-legacy $FIX_LEGACY"; fi
+          if [ -n "$FORCE_TW" ]; then ARGS="$ARGS --force-tw $FORCE_TW"; fi
           if [ "$DRY" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           if [ "$LEGACY" = "true" ]; then ARGS="$ARGS --include-legacy"; fi
           python scripts/lottery_job.py $ARGS

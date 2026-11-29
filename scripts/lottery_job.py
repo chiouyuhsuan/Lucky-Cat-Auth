@@ -119,6 +119,7 @@ def main():
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--include-legacy', action='store_true')
     ap.add_argument('--fix-legacy', default='')
+    ap.add_argument('--force-tw', default='')   # 選號ID=YYYY-MM-DD，逗號分隔
     ap.add_argument('--summary', default='lottery_summary.md')
     args = ap.parse_args()
     dry = args.dry_run
@@ -308,6 +309,44 @@ def main():
                        + (f' ${amt:,}' if amt else ''))
         if fstats and not frows:
             out.append(f'- 未寫入：{dict(fstats)}')
+
+    # 4c. 人工指定期別（先選號、晚上傳的情況：使用者確認是買哪一期，就照那一期對獎）
+    force = [x.strip() for x in args.force_tw.split(',') if x.strip()]
+    if force:
+        out += ['', '### 人工指定期別對獎']
+        by_date = {d['date'].isoformat(): d for d in official}
+        for item in force:
+            if '=' not in item:
+                out.append(f'- `{item}`：格式要是 選號ID=YYYY-MM-DD，略過'); continue
+            x, want = [t.strip() for t in item.split('=', 1)]
+            hits = [(i, r, d) for i, r, d in all_draws if i == x or (len(x) >= 6 and i.startswith(x))]
+            if len(hits) != 1:
+                out.append(f'- `{x}`：對到 {len(hits)} 筆，略過（需剛好一筆）'); continue
+            i, ref, d = hits[0]
+            if not (d.get('schema') == 2 and d.get('lotType') == 'tw' and d.get('tracked')):
+                out.append(f'- `{i[:6]}`：不是要對獎的大樂透紀錄，略過'); continue
+            if d.get('checkedAt'):
+                out.append(f'- `{i[:6]}`：已經對過獎，略過'); continue
+            r = by_date.get(want)
+            if not r:
+                out.append(f'- `{i[:6]}`：找不到 {want} 的開獎資料，略過'); continue
+            if not r['prizesFinal']:
+                out.append(f'- `{i[:6]}`：{want} 獎金尚未公布，略過'); continue
+            lv, matched, has_sp = prize_level(d.get('numbers') or [], r['numbers'], r['special'])
+            amt = prize_amount(lv, r['prizes'])
+            out.append(f'- `{i[:6]}` {d.get("catName", "")} {"（試跑）" if dry else "已寫入"}：第 {r["period"]} 期 {want}，'
+                       f'對中 {matched} 碼{"＋特別號" if has_sp else ""} → {PRIZE_NAMES.get(lv, "未中獎")}'
+                       + (f' ${amt:,}' if amt else ''))
+            if not dry:
+                ref.update({
+                    'drawPeriod': r['period'], 'drawDate': want,
+                    'winNumbers': r['numbers'], 'winSpecial': r['special'],
+                    'matchCount': matched, 'matchSpecial': has_sp,
+                    'prizeLevel': lv, 'prizeDesc': PRIZE_NAMES.get(lv, '未中獎'),
+                    'prizeAmount': amt, 'manualDraw': True,
+                    'checkedAt': firestore.SERVER_TIMESTAMP,
+                })
+                d.update({'prizeLevel': lv, 'prizeAmount': amt, 'checkedAt': True})
 
     # 4b. 舊紀錄重算預覽（只在 --include-legacy 時，且永遠不寫入）
     if args.include_legacy:
