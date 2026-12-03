@@ -140,6 +140,36 @@ await t('大圖不能修改', () => assertFails(updateDoc(doc(alice, 'photos/d1'
 await t('大圖不能刪除', () => assertFails(deleteDoc(doc(alice, 'photos/d1'))));
 await t('任何人可讀大圖', () => assertSucceeds(getDoc(doc(guest, 'photos/d1'))));
 
+console.log('沒登入（匿名帳號）每天 10 筆');
+const anonDb = env.authenticatedContext('anon1', { firebase: { sign_in_provider: 'anonymous' } }).firestore();
+const anon2 = env.authenticatedContext('anon2', { firebase: { sign_in_provider: 'anonymous' } }).firestore();
+const nowU = new Date();
+const TODAY = nowU.getUTCFullYear() * 10000 + (nowU.getUTCMonth() + 1) * 100 + nowU.getUTCDate();
+// 模擬前端匿名存檔：新貓（第一次）或更新貓 + 選號 + 大圖 + 當天次數
+function guestSave(db, uid, n, { newCat: nc = false, quota = true, day = TODAY } = {}) {
+  const b = writeBatch(db);
+  const id = 'g' + (++seq), catId = 'gcat_' + uid;
+  if (nc) b.set(doc(db, 'cats', catId), newCat(uid));
+  else b.update(doc(db, 'cats', catId), { photoThumb: PHOTO, totalDraws: increment(1), lastDrawAt: serverTimestamp() });
+  b.set(doc(db, 'draws', id), newDraw(uid, { catId }));
+  b.set(doc(db, 'photos', id), { uid, data: CARD });
+  if (quota) b.set(doc(db, 'quota', uid), { day, n, at: serverTimestamp() });
+  return b.commit();
+}
+await t('匿名：第 1 筆（新貓）可存', () => assertSucceeds(guestSave(anonDb, 'anon1', 1, { newCat: true })));
+await t('匿名：沒寫當天次數不能存', () => assertFails(guestSave(anonDb, 'anon1', 2, { quota: false })));
+await t('匿名：次數不能跳號', () => assertFails(guestSave(anonDb, 'anon1', 5)));
+await t('匿名：次數不能重設成 1', () => assertFails(guestSave(anonDb, 'anon1', 1)));
+await t('匿名：日期不能亂填', () => assertFails(guestSave(anonDb, 'anon1', 1, { day: TODAY - 1 })));
+await t('匿名：第 2～10 筆可存', async () => { for (let n = 2; n <= 10; n++) await assertSucceeds(guestSave(anonDb, 'anon1', n)); });
+await t('匿名：第 11 筆不能存', () => assertFails(guestSave(anonDb, 'anon1', 11)));
+await t('匿名：只建貓不寫次數不行', () => assertFails(setDoc(doc(anon2, 'cats/gx'), newCat('anon2'))));
+await t('匿名：不能改別人的次數', () => assertFails(setDoc(doc(anon2, 'quota/anon1'), { day: TODAY, n: 1, at: serverTimestamp() })));
+await t('匿名：可讀自己的次數', () => assertSucceeds(getDoc(doc(anonDb, 'quota/anon1'))));
+await t('別人不能讀我的次數', () => assertFails(getDoc(doc(anon2, 'quota/anon1'))));
+await t('不能刪次數', () => assertFails(deleteDoc(doc(anonDb, 'quota/anon1'))));
+await t('正式登入者不受次數限制（不用寫次數）', () => assertSucceeds(saveBatch(alice, newDraw('alice'))));
+
 console.log('stats / draws_results / 其他');
 await t('前端不能再寫 stats', () => assertFails(setDoc(doc(alice, 'stats/global'), { totalDraws: 1 })));
 await t('任何人可讀 stats', () => assertSucceeds(getDoc(doc(guest, 'stats/global'))));

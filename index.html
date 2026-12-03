@@ -407,10 +407,11 @@ input[type=file]{display:none}
 <script type="module">
 import { auth, db } from "./js/firebase.js";
 import { GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged,
-         createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail }
+         createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail,
+         signInAnonymously, linkWithPopup, linkWithCredential, signInWithCredential, EmailAuthProvider }
   from "https://www.gstatic.com/firebasejs/12.12.0/firebase-auth.js";
 import { collection, getDocs, doc, query, orderBy, limit, serverTimestamp,
-         increment, where, writeBatch, getCountFromServer, updateDoc, getDoc }
+         increment, where, writeBatch, getCountFromServer, updateDoc, getDoc, setDoc }
   from "https://www.gstatic.com/firebasejs/12.12.0/firebase-firestore.js";
 const { esc, img, int, ball } = window.Safe;
 
@@ -448,11 +449,16 @@ async function detectLocation() {
 detectLocation();
 
 // ── Auth 狀態 ─────────────────────────────────────────────
-onAuthStateChanged(auth, user => {
+// 沒登入的人按「加入排行榜」時會拿到匿名帳號（12/3 決定）：可以存檔、上排行榜、自動對獎，
+// 但畫面上一律當成「未登入」（右上角、我的帳戶都請他登入）
+// _state.user：目前的 Firebase 帳號（含匿名）；_state.realUser：正式登入的帳號，匿名時是 null
+function applyUser(user) {
   window._state.user = user;
+  window._state.realUser = user && !user.isAnonymous ? user : null;
   window._authReady = true;
   window.LC && LC.setUser(user ? user.uid : null);
   const navRight = document.getElementById('nav-right');
+  user = window._state.realUser;
   if (user) {
     const name = user.displayName || (user.email ? user.email.split('@')[0] : '用戶');
     const photoUrl = img(user.photoURL);
@@ -473,12 +479,44 @@ onAuthStateChanged(auth, user => {
   }
   // 更新結果頁按鈕
   renderResultAction();
-});
+}
+onAuthStateChanged(auth, applyUser);
+
+// 匿名帳號接成正式帳號後，帳號編號不變、onAuthStateChanged 不會再觸發，手動更新畫面
+function afterLink(method) {
+  window.LC && LC.track('guest_linked', { method: method });
+  applyUser(auth.currentUser);
+}
+const isGuestNow = () => !!(auth.currentUser && auth.currentUser.isAnonymous);
+
+// 沒登入的人存檔前先拿匿名帳號
+window._ensureUser = async function() {
+  if (auth.currentUser) return auth.currentUser;
+  const cred = await signInAnonymously(auth);
+  applyUser(cred.user);
+  window.LC && LC.track('guest_account');
+  return cred.user;
+};
 
 // ── 登入方法 ──────────────────────────────────────────────
 window._loginWithGoogle = async function() {
   try {
-    await signInWithPopup(auth, new GoogleAuthProvider());
+    const provider = new GoogleAuthProvider();
+    if (isGuestNow()) {
+      // 匿名帳號：先試著接成這個 Google 帳號（新帳號才接得上）；
+      // 這個 Google 帳號以前登入過的話，直接登入舊帳號，匿名時抽的紀錄不搬（12/3 決定 A）
+      try {
+        await linkWithPopup(auth.currentUser, provider);
+        afterLink('google');
+      } catch (e) {
+        if (e.code !== 'auth/credential-already-in-use' && e.code !== 'auth/email-already-in-use') throw e;
+        const c = GoogleAuthProvider.credentialFromError(e);
+        if (!c) throw e;
+        await signInWithCredential(auth, c);
+      }
+    } else {
+      await signInWithPopup(auth, provider);
+    }
     window.LC && LC.track('login', { method: 'google' });
     window.showToast && window.showToast('✓ 登入成功！');
     // 如果在 email-auth 頁，跳回上傳
@@ -514,7 +552,12 @@ window._loginWithEmail = async function(email, password) {
 
 window._registerWithEmail = async function(email, password) {
   try {
-    const result = await createUserWithEmailAndPassword(auth, email, password);
+    if (isGuestNow()) {
+      await linkWithCredential(auth.currentUser, EmailAuthProvider.credential(email, password));   // 匿名時抽的紀錄一起接上
+      afterLink('email');
+    } else {
+      await createUserWithEmailAndPassword(auth, email, password);
+    }
     window.LC && LC.track('sign_up', { method: 'email' });
     window.showToast && window.showToast('🎉 帳號建立成功！歡迎加入 LuckyCat');
     setTimeout(function() { window._afterLogin(); }, 1200);
@@ -573,6 +616,7 @@ window._findSameCat = async function(catName) {
   return null;
 };
 
+const GUEST_DAILY_LIMIT = 10;
 // ── 儲存一次選號 ──────────────────────────────────────────
 // 貓咪主檔、選號紀錄、大圖用同一個 batch 寫入：要嘛全部成功，要嘛全部不寫
 // existingCatId：沿用既有的貓；null 代表建立新貓
@@ -590,6 +634,16 @@ window._saveDraw = async function(catName, existingCatId) {
 
   const batch   = writeBatch(db);
   const drawRef = doc(collection(db, 'draws'));
+  // 匿名帳號每天最多存 10 筆（12/3 決定）：每次存檔在同一個 batch 把當天次數 +1，規則檢查不超過 10
+  if (user.isAnonymous) {
+    const now = new Date(), day = now.getUTCFullYear() * 10000 + (now.getUTCMonth() + 1) * 100 + now.getUTCDate();
+    const qRef = doc(db, 'quota', user.uid);
+    const qs = await getDoc(qRef);
+    const q = qs.exists() ? qs.data() : null;
+    const n = q && q.day === day ? q.n + 1 : 1;
+    if (n > GUEST_DAILY_LIMIT) { const err = new Error('guest limit'); err.code = 'guest-limit'; throw err; }
+    batch.set(qRef, { day, n, at: serverTimestamp() });
+  }
   const catRef  = existingCatId ? doc(db, 'cats', existingCatId) : doc(collection(db, 'cats'));
 
   if (existingCatId) {
@@ -807,12 +861,22 @@ function drawRowHtml(d) {
 
 window._renderProfile = async function() {
   const el = document.getElementById('profile-content');
-  const user = window._state.user;
+  const user = window._state.realUser;
   if (!user) {
+    // 匿名帳號：告訴他這台裝置抽過幾組，新帳號登入會一起接上
+    let sub = T('pf_need_login_sub');
+    const anon = window._state.user;
+    if (anon && anon.isAnonymous) {
+      try {
+        const c = await getCountFromServer(query(collection(db, 'draws'), where('uid', '==', anon.uid)));
+        const n = c.data().count;
+        if (n) sub = T('pf_guest_sub').replace('{n}', n);
+      } catch (e) {}
+    }
     el.innerHTML = '<div style="text-align:center;padding:48px 0">'
       + '<div style="font-size:52px;margin-bottom:14px">🐱</div>'
       + '<p style="font-size:16px;font-weight:500;color:#26215C;margin:0 0 6px">' + esc(T('pf_need_login')) + '</p>'
-      + '<p style="font-size:13px;color:#888780;margin:0 0 20px">' + esc(T('pf_need_login_sub')) + '</p>'
+      + '<p style="font-size:13px;color:#888780;margin:0 0 20px">' + esc(sub) + '</p>'
       + '<button class="btn" style="max-width:200px;margin:0 auto" onclick="window.showPage(\'email-auth\')">' + esc(T('auth_title')) + '</button>'
       + '</div>';
     return;
@@ -969,6 +1033,7 @@ const I18N = {
     same_cat_yes:'是同一隻！累積紀錄',
     same_cat_no:'不是，建新貓咪',
     done_sub:'開獎後自動對獎，結果會更新在「我的貓咪紀錄」',
+    done_sub_guest:'開獎後自動對獎，結果會顯示在排行榜和貓咪牆。想在「我的貓咪紀錄」看累積結果，登入就好。',
     done_home:'回首頁',
     done_rank:'查看全球排行榜',
     auth_title:'帳號登入 / 註冊',
@@ -1023,7 +1088,10 @@ const I18N = {
     done_sub_untracked:'這組號碼僅供娛樂，不會自動對獎',
     status_pending:'待開獎', status_no_win:'未中獎', status_win:'中獎',
     step_next:'下一步', other_lots:'其他國家樂透', cd_day:'天',
-    guest_hint:'🐾 登入後，你的貓會出現在<b>排行榜</b>和<b>貓咪牆</b>，開獎後自動幫你對獎。沒登入的話，關掉頁面號碼就不見了。',
+    guest_hint:'🐾 不用登入，按「加入排行榜」你的貓就會出現在<b>排行榜</b>和<b>貓咪牆</b>，開獎後自動幫你對獎。想在「我的帳戶」看累積紀錄，再登入就好。',
+    name_agree_guest:'照片和貓名會公開顯示在排行榜和貓咪牆。我同意將貓咪照片、地區和中獎紀錄用於全球排行榜統計。',
+    guest_limit:'沒登入每天最多存 10 筆，登入後就沒有限制',
+    pf_guest_sub:'這台裝置已經抽了 {n} 組。第一次註冊或第一次用 Google 登入的新帳號，這些紀錄會一起接上。',
   },
   en: {
     nav_home:'Home', nav_upload:'Upload', nav_rank:'Leaderboard',
@@ -1062,6 +1130,7 @@ const I18N = {
     same_cat_yes:'Yes! Accumulate records',
     same_cat_no:'No, create a new cat',
     done_sub:'Auto-checked after the draw. See results in My Cats.',
+    done_sub_guest:'Auto-checked after the draw; results show on the leaderboard and the Cat Wall. Sign in to see your history in My Cats.',
     done_home:'Back to Home',
     done_rank:'View Global Leaderboard',
     auth_title:'Sign In / Register',
@@ -1116,7 +1185,10 @@ const I18N = {
     done_sub_untracked:'Just for fun — these numbers are not auto-checked',
     status_pending:'Pending', status_no_win:'No Win', status_win:'Won',
     step_next:'Next', other_lots:'Other countries', cd_day:'d',
-    guest_hint:'🐾 Sign in and your cat appears on the <b>leaderboard</b> and the <b>Cat Wall</b>, with results checked automatically after each draw. Without signing in, your numbers are gone once you close the page.',
+    guest_hint:'🐾 No sign-in needed: tap "Join Leaderboard" and your cat appears on the <b>leaderboard</b> and the <b>Cat Wall</b>, with results checked automatically after each draw. Sign in later to see your history under "My account".',
+    name_agree_guest:'Your cat\'s photo and name will be shown publicly on the leaderboard and the Cat Wall. I agree to use my cat\'s photo, region and prize records for global stats.',
+    guest_limit:'Without signing in you can save up to 10 picks a day. Sign in for no limit.',
+    pf_guest_sub:'This device has {n} picks saved. Create a new account or sign in with Google for the first time and they come with you.',
   },
   ja: {
     nav_home:'ホーム', nav_upload:'アップロード', nav_rank:'ランキング',
@@ -1155,6 +1227,7 @@ const I18N = {
     same_cat_yes:'同じ猫！記録を累積する',
     same_cat_no:'違います、新しい猫を作成',
     done_sub:'抽選後に自動照合し、結果はマイ猫記録に表示されます',
+    done_sub_guest:'抽選後に自動照合し、結果はランキングとねこウォールに表示されます。マイ猫記録で見るにはログインしてください。',
     done_home:'ホームに戻る',
     done_rank:'グローバルランキングを見る',
     auth_title:'ログイン / 登録',
@@ -1209,7 +1282,10 @@ const I18N = {
     done_sub_untracked:'お楽しみ用の番号のため、自動照合は行いません',
     status_pending:'抽選待ち', status_no_win:'外れ', status_win:'当選',
     step_next:'次へ', other_lots:'他の国の宝くじ', cd_day:'日',
-    guest_hint:'🐾 ログインすると、あなたの猫が<b>ランキング</b>と<b>ねこウォール</b>に登場し、抽選後に自動で当選を確認します。ログインしないと、ページを閉じた時点で番号は消えます。',
+    guest_hint:'🐾 ログイン不要。「ランキングに参加」を押すと、あなたの猫が<b>ランキング</b>と<b>ねこウォール</b>に登場し、抽選後に自動で当選を確認します。これまでの記録を見たいときにログインすればOKです。',
+    name_agree_guest:'猫の写真と名前はランキングとねこウォールに公開されます。猫の写真、地域、当選記録を世界ランキングの統計に使用することに同意します。',
+    guest_limit:'ログインなしで保存できるのは1日10件までです。ログインすると制限はありません',
+    pf_guest_sub:'この端末で {n} 件保存しています。新規登録、または初めてGoogleでログインすると、この記録も引き継がれます。',
   }
 };
 
@@ -1398,24 +1474,11 @@ document.addEventListener('click', function(e) {
 });
 
 // 點擊上傳按鈕：未登入先問，已登入直接進
+// 按上傳一律直接進選照片（12/3 決定）：沒登入也先讓人抽到號碼、看到圖卡，
+// 想加入排行榜時結果頁再請他登入。原本先跳登入提示，網路來的新訪客幾乎都停在這一步。
 function handleUploadClick() {
-  // 剛打開網頁時登入狀態還沒確認：先等一下（最多 3 秒），避免已登入的人也跳出登入提示
-  if (!window._authReady) {
-    var waited = 0, iv = setInterval(function () {
-      waited += 100;
-      if (window._authReady || waited >= 3000) { clearInterval(iv); handleUploadClick.go(); }
-    }, 100);
-    return;
-  }
-  handleUploadClick.go();
-}
-handleUploadClick.go = function () {
-  if (window._state && window._state.user) {
-    startUpload();
-  } else {
-    document.getElementById('login-prompt-modal').classList.remove('hidden');
-    ga('login_prompt_show');
-  }
+  ga('upload_start', { logged_in: window._state && window._state.user ? 'yes' : 'no' });
+  startUpload();
 }
 
 function closeModal(id) {
@@ -1602,14 +1665,14 @@ async function shareCard() {
 function renderResultAction() {
   var el = document.getElementById('result-action');
   if (!el) return;
-  var st = window._state || {}, saved = st.saved, user = st.user;
+  var st = window._state || {}, saved = st.saved, user = st.realUser;
   var banner = document.getElementById('result-saved');
   if (saved) {
     var gh = document.getElementById('guest-hint'); if (gh) gh.style.display = 'none';
     var lot = lotInfo(st.curLot);
     banner.style.display = 'block';
     banner.innerHTML = '<b>' + Safe.esc(t('done_title').replace('{name}', st.catName)) + '</b><br>'
-      + Safe.esc(lot.tracked ? t('done_sub') : t('done_sub_untracked'));
+      + Safe.esc(!lot.tracked ? t('done_sub_untracked') : st.realUser ? t('done_sub') : t('done_sub_guest'));
     el.innerHTML = '<button class="btn-outline" onclick="showPage(\'profile\')">' + Safe.esc(t('view_records')) + '</button>'
       + '<button class="btn-outline" onclick="newRound()">' + Safe.esc(t('again_btn')) + '</button>';
     return;
@@ -1617,14 +1680,10 @@ function renderResultAction() {
   banner.style.display = 'none';
   var hint = document.getElementById('guest-hint');
   if (hint) { hint.style.display = user ? 'none' : 'block'; hint.innerHTML = user ? '' : t('guest_hint'); }
-  if (user) {
-    el.innerHTML = '<button class="btn" id="save-btn" onclick="saveCurrent()">' + Safe.esc(t('result_join')) + '</button>'
-      + '<p style="font-size:11px;color:#888780;line-height:1.6;margin:-2px 0 10px;text-align:center">' + Safe.esc(t('name_agree')) + '</p>'
-      + '<button class="btn-outline" onclick="newRound()">' + Safe.esc(t('again_btn')) + '</button>';
-  } else {
-    el.innerHTML = '<button class="btn" onclick="goToLogin()">' + Safe.esc(t('result_join_guest')) + '</button>'
-      + '<button class="btn-outline" onclick="newRound()">' + Safe.esc(t('again_btn')) + '</button>';
-  }
+  // 沒登入也能直接加入排行榜（12/3 決定 B）：按下去才公開，按鈕下方寫明會公開
+  el.innerHTML = '<button class="btn" id="save-btn" onclick="saveCurrent()">' + Safe.esc(t('result_join')) + '</button>'
+    + '<p style="font-size:11px;color:#888780;line-height:1.6;margin:-2px 0 10px;text-align:center">' + Safe.esc(t(user ? 'name_agree' : 'name_agree_guest')) + '</p>'
+    + '<button class="btn-outline" onclick="newRound()">' + Safe.esc(t('again_btn')) + '</button>';
 }
 
 function goToLogin() { ga('login_cta_click', { source: 'result', seconds_on_result: secOnResult() }); showPage('email-auth'); }
@@ -1648,9 +1707,11 @@ async function saveCurrent() {
   if (!btn || btn.classList.contains('disabled') || st.saved) return;   // 防止連點存兩次
   btn.textContent = t('saving'); btn.classList.add('disabled');
   try {
+    var guest = !st.realUser;
+    await window._ensureUser();
     var r = await window._saveDraw(st.catName, (_useExistingCat && _sameCatData) ? _sameCatData.id : null);
     st.saved = r;
-    ga('save_draw', { lottery_type: st.curLot, cat_type: (_useExistingCat && _sameCatData) ? 'existing' : 'new', seconds_on_result: secOnResult() });
+    ga('save_draw', { lottery_type: st.curLot, cat_type: (_useExistingCat && _sameCatData) ? 'existing' : 'new', seconds_on_result: secOnResult(), guest: guest ? 'yes' : 'no' });
     if (r.moved) {
       st.target = r.targetDrawDate; _cards = {};
       renderResultCard();   // 圖卡改成新的開獎日
@@ -1662,7 +1723,7 @@ async function saveCurrent() {
   } catch (e) {
     console.error('saveDraw error:', e);
     ga('save_draw_error', { error_code: e.code || 'unknown' });
-    showToast(t('save_failed'));
+    showToast(e.code === 'guest-limit' ? t('guest_limit') : t('save_failed'), e.code === 'guest-limit' ? 6000 : undefined);
     btn.textContent = t('result_join'); btn.classList.remove('disabled');
     return;
   }
