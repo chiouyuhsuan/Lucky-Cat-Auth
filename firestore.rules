@@ -36,6 +36,19 @@ service cloud.firestore {
       return t is string && t.size() <= 100;
     }
 
+    // ── 沒登入的人（匿名帳號）每天最多存 10 筆（12/3 決定）──
+    // 每次存檔都要在同一個 batch 把 quota/{uid} 的當天次數 +1；貓咪和選號的規則檢查這筆有一起寫
+    function isGuest() {
+      return request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+    function todayUtc() {
+      return request.time.year() * 10000 + request.time.month() * 100 + request.time.day();
+    }
+    function guestQuotaOk() {
+      return !isGuest()
+        || getAfter(/databases/$(database)/documents/quota/$(request.auth.uid)).data.at == request.time;
+    }
+
     // ── 貓咪主檔 ─────────────────────────────────────────
     match /cats/{catId} {
       allow read: if true;
@@ -53,7 +66,8 @@ service cloud.firestore {
         && request.resource.data.totalWins == 0
         && request.resource.data.totalPrize == 0
         && request.resource.data.createdAt == request.time
-        && request.resource.data.lastDrawAt == request.time;
+        && request.resource.data.lastDrawAt == request.time
+        && guestQuotaOk();
 
       // 擁有者只能換照片、抽號次數 +1、更新最後抽號時間
       allow update: if isOwner()
@@ -61,7 +75,8 @@ service cloud.firestore {
              .hasOnly(['photoThumb', 'totalDraws', 'lastDrawAt'])
         && validPhoto(request.resource.data.photoThumb)
         && request.resource.data.totalDraws == resource.data.totalDraws + 1
-        && request.resource.data.lastDrawAt == request.time;
+        && request.resource.data.lastDrawAt == request.time
+        && guestQuotaOk();
 
       allow delete: if false;
     }
@@ -137,7 +152,8 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/cats/$(request.resource.data.catId)).data.uid == request.auth.uid
         && request.resource.data.prizeLevel == 0
         && request.resource.data.prizeAmount == 0
-        && request.resource.data.createdAt == request.time;
+        && request.resource.data.createdAt == request.time
+        && guestQuotaOk();
 
       // 「我買了」：擁有者只能改 purchased / purchasedAt，
       // 限新格式的大樂透、開獎隔天 24:00（台灣時間）之前；已對獎也可以改（讓來不及按的人補登）
@@ -166,6 +182,20 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/draws/$(drawId)).data.uid == request.auth.uid
         && !exists(/databases/$(database)/documents/draws/$(drawId));
       allow update, delete: if false;
+    }
+
+    // ── 匿名帳號每日存檔次數 ─────────────────────────────
+    // { day: UTC 日期 yyyymmdd, n: 當天第幾筆, at: 這次寫入時間 }；只能自己讀寫，次數只能 +1，最多 10
+    match /quota/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['day', 'n', 'at'])
+        && request.resource.data.day == todayUtc()
+        && request.resource.data.at == request.time
+        && request.resource.data.n is int
+        && request.resource.data.n <= 10
+        && request.resource.data.n == ((resource != null && resource.data.day == todayUtc()) ? resource.data.n + 1 : 1);
+      allow delete: if false;
     }
 
     // ── 全站統計（已停用）────────────────────────────────

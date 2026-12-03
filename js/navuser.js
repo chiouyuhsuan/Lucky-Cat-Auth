@@ -62,7 +62,7 @@ document.addEventListener('click', async e => {
 });
 
 onAuthStateChanged(auth, user => {
-  current = user;
+  current = user && !user.isAnonymous ? user : null;   // 匿名帳號（沒登入時存檔用）當成未登入
   if (window.LC) window.LC.setUser(user ? user.uid : null);
   render();
 });
