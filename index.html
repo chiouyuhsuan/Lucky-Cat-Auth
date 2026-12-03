@@ -1398,24 +1398,11 @@ document.addEventListener('click', function(e) {
 });
 
 // 點擊上傳按鈕：未登入先問，已登入直接進
+// 按上傳一律直接進選照片（12/3 決定）：沒登入也先讓人抽到號碼、看到圖卡，
+// 想加入排行榜時結果頁再請他登入。原本先跳登入提示，網路來的新訪客幾乎都停在這一步。
 function handleUploadClick() {
-  // 剛打開網頁時登入狀態還沒確認：先等一下（最多 3 秒），避免已登入的人也跳出登入提示
-  if (!window._authReady) {
-    var waited = 0, iv = setInterval(function () {
-      waited += 100;
-      if (window._authReady || waited >= 3000) { clearInterval(iv); handleUploadClick.go(); }
-    }, 100);
-    return;
-  }
-  handleUploadClick.go();
-}
-handleUploadClick.go = function () {
-  if (window._state && window._state.user) {
-    startUpload();
-  } else {
-    document.getElementById('login-prompt-modal').classList.remove('hidden');
-    ga('login_prompt_show');
-  }
+  ga('upload_start', { logged_in: window._state && window._state.user ? 'yes' : 'no' });
+  startUpload();
 }
 
 function closeModal(id) {
